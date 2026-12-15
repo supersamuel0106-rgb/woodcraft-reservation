@@ -3079,6 +3079,88 @@
         return { success: true };
       };
 
+      /**
+       * 助教/老師延長單筆預約的使用時間（每次 +10 分鐘）
+       * NOTE: 與 shiftReservationTime 不同——這裡是「延長使用時長」（起點不變、結束時間往後），
+       *       後方同機台的排隊/預約若被擠到會依序順延，避免兩人時段重疊。
+       * @param {string} reservationId 欲延長的預約 ID（使用中或尚在等候皆可）
+       * @param {number} extraMinutes 延長分鐘數，預設 10
+       */
+      const extendReservationDuration = async (reservationId, extraMinutes = 10) => {
+        if (!supabaseClient) return { success: false, message: '尚未連線至資料庫' };
+        if (!isTeacherOrTA(activeUser)) return { success: false, message: '僅老師/助教可延長預約' };
+
+        const latestList = (await refreshData()) || reservations;
+        const target = latestList.find(r => r.id === reservationId);
+        if (!target) return { success: false, message: '找不到此預約' };
+
+        const EXTENDABLE_STATUSES = ['使用中', ...WAITING_RESERVATION_STATUSES, '等候提前確認'];
+        if (!EXTENDABLE_STATUSES.includes(target.status)) {
+          return { success: false, message: '此預約已結束或取消，無法延長' };
+        }
+
+        const newDuration = (target.durationMinutes || (target.endMinutes - target.startMinutes)) + extraMinutes;
+        const newEnd = target.endMinutes + extraMinutes;
+
+        // 延長後的時段若與同學在其他機台的預約衝突，交由助教決定
+        const conflict = findStudentConflict(latestList, target.students, target.email, target.startMinutes, newDuration, target.id);
+        if (conflict) {
+          const msg = `⚠️ 延長後與【${conflict.machineName}】（${conflict.startTimeFormatted} ～ ${conflict.endTimeFormatted}）衝堂，仍要延長嗎？`;
+          if (!window.confirm(msg)) return { success: false, message: '已取消延長' };
+        }
+
+        // 後方同機台、尚未開始的預約：被延長的時段擠到就依序順延
+        const followers = latestList
+          .filter(r =>
+            r.machineId === target.machineId &&
+            r.id !== target.id &&
+            WAITING_RESERVATION_STATUSES.includes(r.status) &&
+            !hasReservationStartedOrInUse(r) &&
+            r.startMinutes >= target.startMinutes
+          )
+          .sort((a, b) => a.startMinutes - b.startMinutes);
+
+        const updates = [
+          supabaseClient
+            .from('reservations')
+            .update({
+              duration_minutes: newDuration,
+              end_minutes: newEnd,
+              end_time_formatted: minutesToTime(newEnd)
+            })
+            .eq('id', target.id)
+            .in('status', EXTENDABLE_STATUSES)
+        ];
+
+        let runningEnd = newEnd;
+        for (const item of followers) {
+          if (item.startMinutes >= runningEnd) {
+            runningEnd = item.endMinutes;
+            continue;
+          }
+          const dur = item.durationMinutes || (item.endMinutes - item.startMinutes);
+          const s = runningEnd;
+          const e = s + dur;
+          updates.push(
+            supabaseClient
+              .from('reservations')
+              .update({
+                start_minutes: s,
+                end_minutes: e,
+                start_time_formatted: minutesToTime(s),
+                end_time_formatted: minutesToTime(e)
+              })
+              .eq('id', item.id)
+              .in('status', WAITING_RESERVATION_STATUSES)
+          );
+          runningEnd = e;
+        }
+
+        await Promise.all(updates);
+        await refreshData();
+        return { success: true };
+      };
+
       return (
         <AppContext.Provider value={{
           machines,
@@ -3111,6 +3193,7 @@
           updateSettings,
           reorderMachineQueue,
           shiftReservationTime,
+          extendReservationDuration,
           handleOverdueReservation,
           syncStaleWaitingSchedules,
           advanceQueueForMachine,
@@ -4629,6 +4712,7 @@
       filterStatus,
       onReorder,
       onShift,
+      onExtend,
       onStart,
       onFinish,
       onCancel,
@@ -4725,6 +4809,19 @@
         setIsUpdating(true);
         try {
           await onShift(resId, delta);
+        } finally {
+          setIsUpdating(false);
+        }
+      };
+
+      // 延長使用時間（每次 +10 分鐘），後方排程會自動順延
+      const handleExtendClick = async (res) => {
+        setIsUpdating(true);
+        try {
+          const result = await onExtend(res.id, 10);
+          if (result && !result.success && result.message && result.message !== '已取消延長') {
+            alert(result.message);
+          }
         } finally {
           setIsUpdating(false);
         }
@@ -4831,7 +4928,16 @@
                         <span>({inUseRes.durationMinutes} 分鐘)</span>
                       </div>
                     </div>
-                    <button
+                    <div className="flex flex-col gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleExtendClick(inUseRes)}
+                        className="py-1.5 px-3 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 active:scale-95 shadow-sm cursor-pointer"
+                        title="延長此同學的使用時間 10 分鐘（後方排程自動順延）"
+                      >
+                        ⏱ 延長+10分
+                      </button>
+                      <button
                       type="button"
                       onClick={() => {
                         if (window.confirm(`確定結束【${inUseRes.students.join(', ')}】的使用嗎？\n系統將自動叫號下一位排隊同學！`)) {
@@ -4843,6 +4949,7 @@
                     >
                       ⏹ 結束
                     </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -4940,6 +5047,14 @@
                                 title="將此預約延後 10 分鐘（後方排程將連動順延）"
                               >
                                 ⏩ +10分
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleExtendClick(res)}
+                                className="px-2 py-0.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[10px] font-bold border border-indigo-200 transition-colors active:scale-95 cursor-pointer"
+                                title="延長此預約的使用時間 10 分鐘（後方排程自動順延）"
+                              >
+                                ⏱ 延長+10分
                               </button>
                               <button
                                 type="button"
@@ -5044,6 +5159,7 @@
         cancelReservation,
         reorderMachineQueue,
         shiftReservationTime,
+        extendReservationDuration,
         refreshData
       } = useApp();
       const [filterStatus, setFilterStatus] = useState('ALL'); // 'ALL', 'ACTIVE', 'COMPLETED', 'CANCELLED'
@@ -5193,6 +5309,7 @@
                 filterStatus={filterStatus}
                 onReorder={reorderMachineQueue}
                 onShift={shiftReservationTime}
+                onExtend={extendReservationDuration}
                 onStart={startMachineUsage}
                 onFinish={finishMachineUsage}
                 onCancel={cancelReservation}
@@ -5532,7 +5649,7 @@
       { base: '圓鋸機', col: 3, row: 1 },
       { base: '推台鋸', col: 3, row: 2 },
       { base: '帶鋸機', col: 4, row: 1 },
-      { base: '落地式線鋸機', col: 4, row: 2 }
+      { base: '落地式修邊機', col: 4, row: 2 }
     ];
 
     /**

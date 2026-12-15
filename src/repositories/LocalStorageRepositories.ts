@@ -33,7 +33,7 @@ const DEFAULT_MACHINES: Machine[] = [
   { id: '11. 垂直鑽床（無保護罩）',  name: '11. 垂直鑽床（無保護罩）',  status: '空閒' },
   { id: '12. 臥式花鉋機',             name: '12. 臥式花鉋機',             status: '空閒' },
   { id: '13. 帶鋸機',                 name: '13. 帶鋸機',                 status: '空閒' },
-  { id: '14. 落地式線鋸機',           name: '14. 落地式線鋸機',           status: '空閒' },
+  { id: '14. 落地式線鋸機',           name: '14. 落地式修邊機',           status: '空閒' },
 ];
 
 const DEFAULT_STUDENTS: Student[] = [
